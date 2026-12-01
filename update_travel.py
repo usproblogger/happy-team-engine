@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 API_KEY = os.environ.get("ODDS_API_KEY")
 HISTORY_FILE = "travel_history.json"
+DATA_FILE = "travel_data.json"
 
 STADIUMS = {
     # NBA
@@ -15,7 +16,8 @@ STADIUMS = {
     "Dallas Mavericks": (32.790, -96.810, -6), "Denver Nuggets": (39.749, -105.008, -7),
     "Detroit Pistons": (42.341, -83.055, -5), "Golden State Warriors": (37.768, -122.388, -8),
     "Houston Rockets": (29.751, -95.362, -6), "Indiana Pacers": (39.764, -86.156, -5),
-    "LA Clippers": (34.043, -118.267, -8), "Los Angeles Lakers": (34.043, -118.267, -8),
+    "LA Clippers": (34.043, -118.267, -8), "Los Angeles Clippers": (34.043, -118.267, -8),
+    "Los Angeles Lakers": (34.043, -118.267, -8),
     "Memphis Grizzlies": (35.138, -90.051, -6), "Miami Heat": (25.781, -80.187, -5),
     "Milwaukee Bucks": (43.045, -87.917, -6), "Minnesota Timberwolves": (44.980, -93.276, -6),
     "New Orleans Pelicans": (29.949, -90.082, -6), "New York Knicks": (40.751, -73.993, -5),
@@ -68,6 +70,14 @@ SPORTS = [
     {"odds_key": "americanfootball_nfl", "espn": "football/nfl", "cat": "football"}
 ]
 
+def normalize_team(name):
+    if not name:
+        return ""
+    n = name.strip()
+    if n == "LA Clippers":
+        return "Los Angeles Clippers"
+    return n
+
 def calc_miles(c1, c2):
     R = 3958.8
     lat1, lon1, lat2, lon2 = map(math.radians, [c1[0], c1[1], c2[0], c2[1]])
@@ -84,30 +94,36 @@ def fmt_spread(pt):
     text = f"{val:g}"
     return f"+{text}" if val > 0 else text
 
+def fmt_odds(odds):
+    val = int(round(float(odds)))
+    return f"+{val}" if val > 0 else str(val)
+
 def get_7d_travel_and_finals(espn_path):
     history = {}
     finals = {}
     now = datetime.now(timezone.utc)
-    for days_ago in range(7, -1, -1):
+    for days_ago in range(10, -1, -1):
         dt = now - timedelta(days=days_ago)
         date_str = dt.strftime("%Y%m%d")
         url = f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard?dates={date_str}"
         try:
-            data = requests.get(url, timeout=8).json()
+            resp = requests.get(url, timeout=8)
+            resp.raise_for_status()
+            data = resp.json()
             for ev in data.get("events", []):
                 comp = ev["competitions"][0]
                 completed = comp.get("status", {}).get("type", {}).get("completed", False)
                 host = None
                 scores = {}
                 for c in comp["competitors"]:
-                    name = c["team"]["displayName"]
+                    name = normalize_team(c["team"]["displayName"])
                     if c["homeAway"] == "home":
                         host = name
                     try:
                         scores[name] = float(c.get("score", 0))
                     except (ValueError, TypeError):
                         scores[name] = 0.0
-                    if days_ago > 0:
+                    if 0 < days_ago <= 7:
                         history.setdefault(name, {"venues": [], "last_dt": None})
                         if host:
                             history[name]["venues"].append(host)
@@ -121,8 +137,10 @@ def get_7d_travel_and_finals(espn_path):
     return history, finals
 
 def evaluate_team(team, host_today, history):
-    rec = history.get(team, {"venues": [], "last_dt": None})
-    full_path = rec["venues"] + [host_today]
+    t_norm = normalize_team(team)
+    h_norm = normalize_team(host_today)
+    rec = history.get(t_norm, {"venues": [], "last_dt": None})
+    full_path = rec["venues"] + [h_norm]
 
     miles = 0
     tz_shifts = 0
@@ -133,13 +151,13 @@ def evaluate_team(team, host_today, history):
             miles += calc_miles(p_coord, c_coord)
             tz_shifts += abs(c_coord[2] - p_coord[2])
 
-    is_home_game = (host_today == team)
+    is_home_game = (h_norm == t_norm)
     if is_home_game:
         current_road_legs = 0
     else:
         current_road_legs = 1
         for i in range(len(full_path) - 2, -1, -1):
-            if full_path[i] == team:
+            if full_path[i] == t_norm:
                 break
             current_road_legs += 1
 
@@ -157,12 +175,12 @@ def load_history():
                 data = json.load(f)
                 if isinstance(data, list):
                     return data
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"Warning reading {HISTORY_FILE}: {e}")
     return []
 
-def calc_unit_profit(ml):
-    val = float(ml or -110)
+def calc_unit_profit(odds):
+    val = float(odds or -110)
     if val > 0:
         return round(100.0 * (val / 100.0), 2)
     if val < 0:
@@ -172,8 +190,8 @@ def calc_unit_profit(ml):
 def grade_history(history_entries, finals_by_sport):
     for entry in history_entries:
         sport_finals = finals_by_sport.get(entry.get("sport"), {})
-        home = entry.get("homeTeam")
-        away = entry.get("awayTeam")
+        home = normalize_team(entry.get("homeTeam"))
+        away = normalize_team(entry.get("awayTeam"))
         if not home or not away:
             continue
         key = tuple(sorted([home, away]))
@@ -185,7 +203,6 @@ def grade_history(history_entries, finals_by_sport):
         a_score = scores.get(away, 0.0)
         entry["finalScore"] = f"{away} {int(a_score)} - {home} {int(h_score)}"
 
-        # Grade Moneyline
         if entry.get("status") not in ("won", "lost", "push"):
             if h_score == a_score:
                 entry["status"] = "push"
@@ -197,7 +214,6 @@ def grade_history(history_entries, finals_by_sport):
                 entry["status"] = "lost"
                 entry["netProfit"] = -100.0
 
-        # Grade Spread (ATS)
         if entry.get("spreadLine") is not None and entry.get("spreadStatus") not in ("won", "lost", "push"):
             h_spread = float(entry["spreadLine"])
             adjusted_home = h_score + h_spread
@@ -212,7 +228,26 @@ def grade_history(history_entries, finals_by_sport):
                 entry["spreadProfit"] = -100.0
     return history_entries
 
+def extract_markets(bookmakers, home, away):
+    ml_map = {}
+    sp_map = {}
+    for bm in bookmakers:
+        markets = {m["key"]: m["outcomes"] for m in bm.get("markets", [])}
+        if not ml_map and markets.get("h2h"):
+            for o in markets["h2h"]:
+                ml_map[normalize_team(o["name"])] = o["price"]
+        if not sp_map and markets.get("spreads"):
+            for o in markets["spreads"]:
+                sp_map[normalize_team(o["name"])] = o
+        if ml_map and sp_map:
+            break
+    return ml_map, sp_map
+
 def run():
+    if not API_KEY:
+        print("ODDS_API_KEY not set; preserving existing JSON files.")
+        return
+
     results = []
     history_entries = load_history()
     existing_map = {item["id"]: item for item in history_entries if item.get("id")}
@@ -226,25 +261,25 @@ def run():
         url = f"https://api.the-odds-api.com/v4/sports/{cfg['odds_key']}/odds/"
         params = {"apiKey": API_KEY, "regions": "us", "markets": "h2h,spreads", "oddsFormat": "american"}
         try:
-            games = requests.get(url, params=params, timeout=10).json()
+            resp = requests.get(url, params=params, timeout=10)
+            resp.raise_for_status()
+            games = resp.json()
             if not isinstance(games, list):
                 continue
             for g in games:
-                home, away = g.get("home_team"), g.get("away_team")
+                home = normalize_team(g.get("home_team"))
+                away = normalize_team(g.get("away_team"))
                 bms = g.get("bookmakers", [])
-                if not bms:
+                if not bms or not home or not away:
                     continue
 
-                markets = {m["key"]: m["outcomes"] for m in bms[0].get("markets", [])}
-                h2h_outcomes = markets.get("h2h", [])
-                if not h2h_outcomes:
+                ml_map, sp_map = extract_markets(bms, home, away)
+                if not ml_map:
                     continue
 
-                ml_map = {o["name"]: o["price"] for o in h2h_outcomes}
-                home_ml, away_ml = ml_map.get(home, -110), ml_map.get(away, -110)
+                home_ml = ml_map.get(home, -110)
+                away_ml = ml_map.get(away, -110)
 
-                spread_outcomes = markets.get("spreads", [])
-                sp_map = {o["name"]: o for o in spread_outcomes}
                 home_sp_obj = sp_map.get(home, {})
                 away_sp_obj = sp_map.get(away, {})
 
@@ -258,10 +293,10 @@ def run():
                 gap = away_fat - home_fat
 
                 if gap >= 20 and home_fat <= 25:
-                    matchup_str = f"✈️ {away} ({'+' if away_ml > 0 else ''}{away_ml}) @ 😊 {home} ({'+' if home_ml > 0 else ''}{home_ml})"
+                    matchup_str = f"✈️ {away} ({fmt_odds(away_ml)}) @ 😊 {home} ({fmt_odds(home_ml)})"
                     spread_matchup_str = (
-                        f"✈️ {away} ({fmt_spread(away_spread)} / {'+' if away_sp_odds > 0 else ''}{away_sp_odds}) @ "
-                        f"😊 {home} ({fmt_spread(home_spread)} / {'+' if home_sp_odds > 0 else ''}{home_sp_odds})"
+                        f"✈️ {away} ({fmt_spread(away_spread)} / {fmt_odds(away_sp_odds)}) @ "
+                        f"😊 {home} ({fmt_spread(home_spread)} / {fmt_odds(home_sp_odds)})"
                         if home_spread is not None else matchup_str
                     )
 
@@ -316,7 +351,7 @@ def run():
 
     history_entries = grade_history(history_entries, finals_by_sport)
 
-    with open("travel_data.json", "w") as f:
+    with open(DATA_FILE, "w") as f:
         json.dump(results, f, indent=2)
 
     with open(HISTORY_FILE, "w") as f:
